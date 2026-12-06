@@ -19,6 +19,36 @@ const DEFAULT_TIMEOUT = 10_000; // 10 seconds
 const DEFAULT_RETRIES = 3;
 const DEFAULT_POLL_INTERVAL = 10_000; // 10 seconds
 
+function createAbortError(signal: AbortSignal): Error {
+  const reason: unknown = (signal as { reason?: unknown }).reason;
+  if (reason instanceof Error) {
+    return reason;
+  }
+  if (typeof DOMException !== "undefined") {
+    return new DOMException("The operation was aborted", "AbortError");
+  }
+  const err = new Error("The operation was aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(createAbortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Client for interacting with an AOSSIE Relay Server.
  *
@@ -113,6 +143,7 @@ export class RelayClient {
 
     return this.request<Message[]>(
       `/api/messages/${encodeURIComponent(address)}${qs ? `?${qs}` : ""}`,
+      options?.signal ? { signal: options.signal } : undefined,
     );
   }
 
@@ -165,6 +196,7 @@ export class RelayClient {
 
     let stopped = false;
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const pollController = new AbortController();
 
     const reportError = (err: unknown): void => {
       if (stopped) return;
@@ -186,10 +218,11 @@ export class RelayClient {
 
       let messages: Message[] | undefined;
       try {
-        messages = await this.receive(
-          address,
-          cursor === undefined ? undefined : { after: cursor },
-        );
+        const receiveOptions: ReceiveOptions = { signal: pollController.signal };
+        if (cursor !== undefined) {
+          receiveOptions.after = cursor;
+        }
+        messages = await this.receive(address, receiveOptions);
       } catch (err) {
         reportError(err);
       }
@@ -223,8 +256,13 @@ export class RelayClient {
 
     // Return stop function
     return () => {
+      if (stopped) return;
       stopped = true;
-      if (timeoutId) clearTimeout(timeoutId);
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      pollController.abort();
     };
   }
 
@@ -247,13 +285,38 @@ export class RelayClient {
       headers["X-API-Key"] = this.apiKey;
     }
 
+    const externalSignal = init?.signal ?? undefined;
+    if (externalSignal?.aborted) {
+      throw createAbortError(externalSignal);
+    }
+
     const maxRetries = init?.method === "POST" ? 0 : this.retries;
     let lastError: Error | undefined;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (externalSignal?.aborted) {
+        throw createAbortError(externalSignal);
+      }
+
+      let timedOut = false;
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+        const timeoutId = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, this.timeout);
+
+        const onExternalAbort = (): void => {
+          controller.abort();
+        };
+
+        if (externalSignal) {
+          if (externalSignal.aborted) {
+            clearTimeout(timeoutId);
+            throw createAbortError(externalSignal);
+          }
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
 
         try {
           const response = await fetch(url, {
@@ -315,15 +378,25 @@ export class RelayClient {
           );
         } finally {
           clearTimeout(timeoutId);
+          externalSignal?.removeEventListener("abort", onExternalAbort);
         }
       } catch (error) {
+        // Caller-initiated abort must stop immediately without retrying or wrapping as a timeout
+        if (externalSignal?.aborted) {
+          throw createAbortError(externalSignal);
+        }
+
         // If it's one of our typed errors, don't retry (except 5xx which are handled above)
         if (error instanceof RelayError && error.statusCode !== 0 && error.statusCode < 500) {
           throw error;
         }
 
         // Network error or abort — wrap and potentially retry
-        if (error instanceof DOMException && error.name === "AbortError") {
+        if (
+          timedOut ||
+          (error instanceof DOMException && error.name === "AbortError") ||
+          (error instanceof Error && error.name === "AbortError")
+        ) {
           lastError = new RelayNetworkError("Request timed out");
         } else if (error instanceof RelayError) {
           lastError = error;
@@ -338,7 +411,7 @@ export class RelayClient {
       if (attempt < maxRetries) {
         const delay = Math.pow(2, attempt) * 1000;
         const jitter = Math.random() * 1000;
-        await new Promise((resolve) => setTimeout(resolve, delay + jitter));
+        await sleepWithSignal(delay + jitter, externalSignal);
       }
     }
 

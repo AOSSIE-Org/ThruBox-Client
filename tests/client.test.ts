@@ -528,6 +528,141 @@ describe("RelayClient", () => {
       expect(() => client.poll("0x1", vi.fn(), { after: -1 })).toThrow();
       expect(() => client.poll("0x1", vi.fn(), { after: 1.5 })).toThrow();
     });
+
+    it("should abort an in-flight fetch immediately when stop() is called", async () => {
+      vi.useFakeTimers();
+
+      try {
+        let fetchSignal: AbortSignal | undefined;
+        mockFetch.mockImplementation(
+          (_url: string, init?: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              fetchSignal = init?.signal ?? undefined;
+              fetchSignal?.addEventListener("abort", () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              });
+            }),
+        );
+
+        const callback = vi.fn();
+        const onError = vi.fn();
+        const stop = client.poll("0x1", callback, { intervalMs: 1000, onError });
+
+        await vi.advanceTimersByTimeAsync(10);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(fetchSignal?.aborted).toBe(false);
+
+        stop();
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        expect(fetchSignal?.aborted).toBe(true);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(callback).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("should cancel pending retry backoff and prevent zombie retries after stop()", async () => {
+      vi.useFakeTimers();
+
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 3,
+          timeout: 5000,
+        });
+        mockFetch.mockImplementation(() => Promise.resolve(textResponse("unavailable", 503)));
+
+        const callback = vi.fn();
+        const onError = vi.fn();
+        const stop = retryClient.poll("0x1", callback, { intervalMs: 1000, onError });
+
+        // First attempt returns 503 and enters exponential backoff wait
+        await vi.advanceTimersByTimeAsync(10);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+
+        stop();
+        // Calling stop() a second time should be a safe no-op
+        stop();
+
+        // Advance well past all retry backoffs and polling intervals
+        await vi.advanceTimersByTimeAsync(30_000);
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(callback).not.toHaveBeenCalled();
+        expect(onError).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  // --- AbortSignal cancellation in receive() ---
+
+  describe("receive() AbortSignal cancellation", () => {
+    it("should reject immediately without calling fetch when signal is already aborted", async () => {
+      const controller = new AbortController();
+      controller.abort();
+
+      await expect(client.receive("0x1", { signal: controller.signal })).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("should abort in-flight receive() without retrying when caller signal aborts", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 3,
+        timeout: 5000,
+      });
+      const controller = new AbortController();
+
+      mockFetch.mockImplementation(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+          }),
+      );
+
+      const pending = retryClient.receive("0x1", { signal: controller.signal });
+      controller.abort();
+
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should cancel retry backoff when caller signal aborts mid-backoff", async () => {
+      vi.useFakeTimers();
+
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 3,
+          timeout: 5000,
+        });
+        const controller = new AbortController();
+        mockFetch.mockResolvedValue(textResponse("unavailable", 503));
+
+        const pending = retryClient.receive("0x1", { signal: controller.signal });
+        const rejection = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+        await vi.advanceTimersByTimeAsync(10);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+
+        controller.abort();
+        await rejection;
+        await vi.advanceTimersByTimeAsync(30_000);
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   // --- Validation & URL handling ---
