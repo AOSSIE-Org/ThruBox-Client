@@ -183,6 +183,33 @@ describe("RelayClient", () => {
       }
     });
 
+    it("should clamp a negative Retry-After to 0", async () => {
+      mockFetch.mockResolvedValueOnce(
+        textResponse("rate limited", 429, { "Retry-After": "-5" }),
+      );
+
+      expect.assertions(2);
+      try {
+        await client.receive("0x1");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayRateLimitError);
+        expect((e as RelayRateLimitError).retryAfter).toBe(0);
+      }
+    });
+
+    it("should fall back to 60 when Retry-After is not a finite number", async () => {
+      mockFetch.mockResolvedValueOnce(
+        textResponse("rate limited", 429, { "Retry-After": "Infinity" }),
+      );
+
+      expect.assertions(1);
+      try {
+        await client.receive("0x1");
+      } catch (e) {
+        expect((e as RelayRateLimitError).retryAfter).toBe(60);
+      }
+    });
+
     it("should throw RelayNotFoundError on 404", async () => {
       mockFetch.mockResolvedValueOnce(textResponse("not found", 404));
 
