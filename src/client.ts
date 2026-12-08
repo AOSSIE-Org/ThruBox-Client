@@ -290,8 +290,8 @@ export class RelayClient {
             let retryAfter = 60;
             if (retryAfterHeader) {
               const parsedNum = Number(retryAfterHeader);
-              if (!Number.isNaN(parsedNum)) {
-                retryAfter = parsedNum;
+              if (Number.isFinite(parsedNum)) {
+                retryAfter = Math.max(0, parsedNum);
               } else {
                 const date = new Date(retryAfterHeader).getTime();
                 if (!isNaN(date)) {
