@@ -4,11 +4,21 @@
 export class RelayError extends Error {
   /** HTTP status code from the relay server, if applicable */
   public readonly statusCode: number;
+  /** Original error that caused this error, if provided */
+  public readonly cause?: unknown;
 
-  constructor(message: string, statusCode: number) {
+  constructor(message: string, statusCode: number, options?: { cause?: unknown }) {
     super(message);
     this.name = "RelayError";
     this.statusCode = statusCode;
+    if (options && "cause" in options) {
+      Object.defineProperty(this, "cause", {
+        value: options.cause,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
   }
 }
 
