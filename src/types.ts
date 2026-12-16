@@ -48,6 +48,8 @@ export interface ReceiveOptions {
   after?: number;
   /** Return at most this many messages (1 to 1000 on the reference server). */
   limit?: number;
+  /** Optional AbortSignal to cancel the request and any pending retries. */
+  signal?: AbortSignal;
 }
 
 /**
