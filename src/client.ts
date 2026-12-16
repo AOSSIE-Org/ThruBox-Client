@@ -268,7 +268,18 @@ export class RelayClient {
             if (response.status === 204) {
               return undefined as T;
             }
-            return (await response.json()) as T;
+            try {
+              return (await response.json()) as T;
+            } catch (err) {
+              if (err instanceof SyntaxError) {
+                throw new RelayError(
+                  `Invalid JSON response (HTTP ${response.status}): ${err.message}`,
+                  response.status,
+                  { cause: err },
+                );
+              }
+              throw err;
+            }
           }
 
           // Handle specific error codes (no retry)

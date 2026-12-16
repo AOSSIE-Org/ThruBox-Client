@@ -209,6 +209,134 @@ describe("RelayClient", () => {
     });
   });
 
+  // --- Response parsing & HTTP 204 ---
+
+  describe("response parsing", () => {
+    it("should parse and return valid JSON on HTTP 200", async () => {
+      const payload = [message("msg-1", 1)];
+      mockFetch.mockResolvedValueOnce(jsonResponse(payload, 200));
+
+      const result = await client.receive("0x1");
+
+      expect(result).toEqual(payload);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should throw RelayError (not RelayNetworkError) on malformed JSON with HTTP 200", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("{invalid json", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      expect.assertions(5);
+      try {
+        await client.receive("0x1");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayError);
+        expect(e).not.toBeInstanceOf(RelayNetworkError);
+        expect((e as RelayError).statusCode).toBe(200);
+        expect((e as RelayError).cause).toBeInstanceOf(SyntaxError);
+        expect((e as RelayError).message).toContain("HTTP 200");
+      }
+    });
+
+    it("should preserve HTTP 201 status code when 201 body is invalid JSON", async () => {
+      mockFetch.mockResolvedValueOnce(
+        new Response("not json", {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+      expect.assertions(3);
+      try {
+        await client.send({ to: "0x1", from: "0x2", payload: "data" });
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayError);
+        expect(e).not.toBeInstanceOf(RelayNetworkError);
+        expect((e as RelayError).statusCode).toBe(201);
+      }
+    });
+
+    it("should classify HTML error page on HTTP 200 as RelayError without retrying", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 3,
+      });
+
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(
+          new Response("<html><body>502 Bad Gateway</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          }),
+        ),
+      );
+
+      expect.assertions(5);
+      try {
+        await retryClient.receive("0x1");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayError);
+        expect(e).not.toBeInstanceOf(RelayNetworkError);
+        expect((e as RelayError).statusCode).toBe(200);
+        expect((e as RelayError).cause).toBeInstanceOf(SyntaxError);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should classify empty body on HTTP 200 as RelayError without retrying", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 2,
+      });
+
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(
+          new Response("", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      );
+
+      expect.assertions(5);
+      try {
+        await retryClient.receive("0x1");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayError);
+        expect(e).not.toBeInstanceOf(RelayNetworkError);
+        expect((e as RelayError).statusCode).toBe(200);
+        expect((e as RelayError).cause).toBeInstanceOf(SyntaxError);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should return undefined on HTTP 204 without calling response.json()", async () => {
+      const response = new Response(null, { status: 204 });
+      const jsonSpy = vi.spyOn(response, "json");
+      mockFetch.mockResolvedValueOnce(response);
+
+      const result = await client.receive("0x1");
+
+      expect(result).toBeUndefined();
+      expect(jsonSpy).not.toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should support optional non-enumerable cause on RelayError", () => {
+      const withoutCause = new RelayError("plain", 400);
+      expect(withoutCause.cause).toBeUndefined();
+      expect("cause" in withoutCause).toBe(false);
+
+      const rootCause = new SyntaxError("bad json");
+      const withCause = new RelayError("wrapped", 200, { cause: rootCause });
+      expect(withCause.cause).toBe(rootCause);
+      expect(Object.keys(withCause)).not.toContain("cause");
+      expect(Object.getOwnPropertyDescriptor(withCause, "cause")?.enumerable).toBe(false);
+    });
+  });
+
   // --- Retry logic ---
 
   describe("retry logic", () => {
@@ -253,6 +381,87 @@ describe("RelayClient", () => {
 
       await expect(retryClient.receive("0x1")).rejects.toThrow(RelayError);
       expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should NOT retry on malformed JSON in 2xx responses", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 3,
+      });
+
+      mockFetch.mockImplementation(() =>
+        Promise.resolve(
+          new Response("{bad json", {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        ),
+      );
+
+      expect.assertions(4);
+      try {
+        await retryClient.receive("0x1");
+      } catch (e) {
+        expect(e).toBeInstanceOf(RelayError);
+        expect(e).not.toBeInstanceOf(RelayNetworkError);
+        expect((e as RelayError).statusCode).toBe(200);
+      }
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should retry genuine network failures and throw RelayNetworkError after retries", async () => {
+      vi.useFakeTimers();
+      const mathRandomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 2,
+        });
+
+        mockFetch.mockRejectedValue(new TypeError("Failed to fetch"));
+
+        const promise = retryClient.receive("0x1");
+        const assertion = expect(promise).rejects.toThrow(RelayNetworkError);
+
+        // 1st attempt fails -> waits 1500ms; 2nd attempt fails -> waits 2500ms
+        await vi.advanceTimersByTimeAsync(1550);
+        await vi.advanceTimersByTimeAsync(2550);
+
+        await assertion;
+        expect(mockFetch).toHaveBeenCalledTimes(3);
+      } finally {
+        mathRandomSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("should still retry when response body reading aborts with AbortError", async () => {
+      vi.useFakeTimers();
+      const mathRandomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 1,
+        });
+
+        const abortingResponse = {
+          ok: true,
+          status: 200,
+          json: vi.fn().mockRejectedValueOnce(new DOMException("Aborted", "AbortError")),
+        } as unknown as Response;
+
+        const payload = [message("1", 1)];
+        mockFetch
+          .mockResolvedValueOnce(abortingResponse)
+          .mockResolvedValueOnce(jsonResponse(payload));
+
+        const promise = retryClient.receive("0x1");
+        await vi.advanceTimersByTimeAsync(1550);
+
+        const result = await promise;
+        expect(result).toEqual(payload);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      } finally {
+        mathRandomSpy.mockRestore();
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -527,6 +736,49 @@ describe("RelayClient", () => {
     it("should reject an invalid cursor", () => {
       expect(() => client.poll("0x1", vi.fn(), { after: -1 })).toThrow();
       expect(() => client.poll("0x1", vi.fn(), { after: 1.5 })).toThrow();
+    });
+
+    it("should report RelayError without retrying or advancing cursor on malformed 2xx JSON", async () => {
+      vi.useFakeTimers();
+
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", { retries: 2 });
+        mockFetch
+          .mockResolvedValueOnce(
+            new Response("{bad json", {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          )
+          .mockImplementation(() => Promise.resolve(jsonResponse([message("a", 4)])));
+
+        const callback = vi.fn();
+        const onError = vi.fn();
+        const stop = retryClient.poll("0x1", callback, {
+          intervalMs: 1000,
+          after: 0,
+          onError,
+        });
+
+        await vi.advanceTimersByTimeAsync(50);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(onError).toHaveBeenCalledOnce();
+        const reported = onError.mock.calls[0]?.[0];
+        expect(reported).toBeInstanceOf(RelayError);
+        expect(reported).not.toBeInstanceOf(RelayNetworkError);
+        expect((reported as RelayError).statusCode).toBe(200);
+
+        await vi.advanceTimersByTimeAsync(1050);
+        stop();
+
+        expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+          "http://localhost:3000/api/messages/0x1?after=0",
+          "http://localhost:3000/api/messages/0x1?after=0",
+        ]);
+        expect(callback).toHaveBeenCalledWith([message("a", 4)]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
