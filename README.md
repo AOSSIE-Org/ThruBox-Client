@@ -68,7 +68,7 @@ A **zero-dependency** TypeScript SDK for the [ThruBox Server](https://github.com
 
 - **Zero Runtime Dependencies**: Only devDependencies for build/test
 - **Typed Errors**: Specific error classes for rate limiting, payload size, not found, etc.
-- **Automatic Retry**: Exponential backoff on 5xx and network errors
+- **Automatic Retry**: Exponential backoff on 5xx and network errors for GET requests, and for `send()` when `retrySend` is enabled
 - **Polling**: Built-in `poll()` helper with a stop function
 - **Dual Format**: Ships ESM + CJS with TypeScript declarations
 - **Tiny**: ~2.5 KB minified

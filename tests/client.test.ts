@@ -322,6 +322,9 @@ describe("RelayClient", () => {
 
         await expect(promise).resolves.toEqual(message("abc", 1));
         expect(mockFetch).toHaveBeenCalledTimes(2);
+        // The retry repeats the same POST with the same body.
+        expect(mockFetch.mock.calls[1][1].method).toBe("POST");
+        expect(mockFetch.mock.calls[1][1].body).toBe(mockFetch.mock.calls[0][1].body);
       } finally {
         randomSpy.mockRestore();
         vi.useRealTimers();
