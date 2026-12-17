@@ -42,6 +42,7 @@ export class RelayClient {
   private readonly apiKey: string | undefined;
   private readonly timeout: number;
   private readonly retries: number;
+  private readonly retrySend: boolean;
 
   /**
    * Create a new RelayClient pointing to any relay server.
@@ -63,6 +64,7 @@ export class RelayClient {
     this.apiKey = options?.apiKey;
     this.timeout = options?.timeout ?? DEFAULT_TIMEOUT;
     this.retries = options?.retries ?? DEFAULT_RETRIES;
+    this.retrySend = options?.retrySend ?? false;
 
     if (this.timeout <= 0 || !Number.isFinite(this.timeout)) {
       throw new Error("Timeout must be a positive finite number");
@@ -76,8 +78,11 @@ export class RelayClient {
    * Send an encrypted message through the relay.
    *
    * @param params - The message to send (to, from, payload)
-   * Retrying an identical send is safe on current servers: the server stores
-   * it once and returns the existing message.
+   *
+   * Not retried by default. Set `retrySend: true` in the client options to
+   * retry on network errors, timeouts and 5xx responses. That is safe on
+   * ThruBox Server 1.0+, which stores an identical send once and returns the
+   * existing message; older servers could store a retried send twice.
    *
    * @returns The stored message with server-generated ID, seq and timestamps
    * @throws {RelayPayloadTooLargeError} If the payload exceeds the server's max size
@@ -85,10 +90,11 @@ export class RelayClient {
    * @throws {RelayUnauthorizedError} If an API key is required but missing/invalid
    */
   async send(params: SendParams): Promise<Message> {
-    const response = await this.request<Message>("/api/messages", {
-      method: "POST",
-      body: JSON.stringify(params),
-    });
+    const response = await this.request<Message>(
+      "/api/messages",
+      { method: "POST", body: JSON.stringify(params) },
+      this.retrySend ? this.retries : 0,
+    );
     return response;
   }
 
@@ -231,10 +237,15 @@ export class RelayClient {
   /**
    * Internal method that performs HTTP requests with retry logic.
    * Handles error mapping, timeouts, and exponential backoff.
+   *
+   * @param retriesOverride - Retries after the first attempt. When omitted,
+   *   POST requests are not retried (they may not be idempotent) and other
+   *   methods use the client's `retries`.
    */
   private async request<T>(
     path: string,
     init?: RequestInit,
+    retriesOverride?: number,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
 
@@ -247,7 +258,8 @@ export class RelayClient {
       headers["X-API-Key"] = this.apiKey;
     }
 
-    const maxRetries = init?.method === "POST" ? 0 : this.retries;
+    const maxRetries =
+      retriesOverride ?? (init?.method === "POST" ? 0 : this.retries);
     let lastError: Error | undefined;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
