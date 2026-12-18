@@ -20,6 +20,19 @@ const DEFAULT_RETRIES = 3;
 const DEFAULT_POLL_INTERVAL = 10_000; // 10 seconds
 
 /**
+ * Read an error response's body text. If the read fails (for example the
+ * request timeout aborts a stalled body), return "" so the caller still throws
+ * the typed error for the HTTP status instead of a retryable network error.
+ */
+async function readErrorText(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch {
+    return "";
+  }
+}
+
+/**
  * Client for interacting with an AOSSIE Relay Server.
  *
  * @example
@@ -289,7 +302,7 @@ export class RelayClient {
           }
 
           if (response.status === 404) {
-            const text = await response.text();
+            const text = await readErrorText(response);
             throw new RelayNotFoundError(text || "Not found");
           }
 
@@ -316,7 +329,7 @@ export class RelayClient {
 
           // 4xx errors (no retry)
           if (response.status >= 400 && response.status < 500) {
-            const text = await response.text();
+            const text = await readErrorText(response);
             throw new RelayError(text || `Request failed`, response.status);
           }
 

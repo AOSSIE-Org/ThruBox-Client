@@ -3,6 +3,7 @@ import { RelayClient } from "../src/client";
 import {
   RelayError,
   RelayNetworkError,
+  RelayNotFoundError,
   RelayRateLimitError,
   RelayPayloadTooLargeError,
   RelayUnauthorizedError,
@@ -368,6 +369,37 @@ describe("RelayClient", () => {
       await expect(retryClient.send(params)).rejects.toThrow(ErrorClass);
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
+
+    // A response whose headers arrived but whose body read fails (e.g. the
+    // request timeout aborts a stalled body).
+    function brokenBodyResponse(status: number): Response {
+      return {
+        ok: false,
+        status,
+        headers: new Headers(),
+        text: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
+        json: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
+      } as unknown as Response;
+    }
+
+    it.each([
+      [400, RelayError],
+      [404, RelayNotFoundError],
+    ])(
+      "keeps a %i terminal when reading its body fails, even when retrySend is true",
+      async (status, ErrorClass) => {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 2,
+          retrySend: true,
+        });
+        mockFetch.mockResolvedValueOnce(brokenBodyResponse(status));
+
+        const error = await retryClient.send(params).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ErrorClass);
+        expect(error).toMatchObject({ statusCode: status });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it("does not retry send() when retrySend is true but retries is 0", async () => {
       const retryClient = new RelayClient("http://localhost:3000", {
