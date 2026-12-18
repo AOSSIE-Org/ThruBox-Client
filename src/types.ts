@@ -58,8 +58,21 @@ export interface ClientOptions {
   apiKey?: string;
   /** Request timeout in milliseconds. Default: 10000 (10 seconds) */
   timeout?: number;
-  /** Number of retry attempts on network errors / 5xx responses. Default: 3 */
+  /**
+   * Number of retry attempts on network errors, timeouts and 5xx responses.
+   * Applies to `receive()` and `health()`; applies to `send()` only when
+   * `retrySend` is true. Default: 3
+   */
   retries?: number;
+  /**
+   * Let `send()` use `retries` and backoff on network errors, timeouts and
+   * 5xx responses. 401, 413, 429 and other 4xx responses still fail at once.
+   *
+   * Only turn this on against ThruBox Server 1.0 or later, where an identical
+   * send is stored once. Older servers give each send a random UUID, so a
+   * retried send could be stored twice. Default: false
+   */
+  retrySend?: boolean;
 }
 
 /**

@@ -3,6 +3,7 @@ import { RelayClient } from "../src/client";
 import {
   RelayError,
   RelayNetworkError,
+  RelayNotFoundError,
   RelayRateLimitError,
   RelayPayloadTooLargeError,
   RelayUnauthorizedError,
@@ -252,6 +253,162 @@ describe("RelayClient", () => {
       mockFetch.mockResolvedValueOnce(textResponse("bad request", 400));
 
       await expect(retryClient.receive("0x1")).rejects.toThrow(RelayError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("send() retry (retrySend)", () => {
+    const params = { to: "0x1", from: "0x2", payload: "p" };
+
+    function abortError(): DOMException {
+      return new DOMException("The operation was aborted", "AbortError");
+    }
+
+    it("does not retry send() by default, even with retries set", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", { retries: 2 });
+      mockFetch.mockResolvedValueOnce(textResponse("unavailable", 503));
+
+      await expect(retryClient.send(params)).rejects.toThrow(RelayError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not retry a timed-out send() by default", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", { retries: 2 });
+      mockFetch.mockRejectedValueOnce(abortError());
+
+      await expect(retryClient.send(params)).rejects.toThrow(RelayNetworkError);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries send() on 503 with backoff when retrySend is true", async () => {
+      vi.useFakeTimers();
+      const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter = 500ms
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 2,
+          retrySend: true,
+        });
+        mockFetch
+          .mockResolvedValueOnce(textResponse("unavailable", 503))
+          .mockResolvedValueOnce(jsonResponse(message("abc", 1), 201));
+
+        const promise = retryClient.send(params);
+        await vi.advanceTimersByTimeAsync(1550); // 1000ms backoff + 500ms jitter
+
+        await expect(promise).resolves.toEqual(message("abc", 1));
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        // The retry repeats the same POST with the same body.
+        expect(mockFetch.mock.calls[1][1].method).toBe("POST");
+        expect(mockFetch.mock.calls[1][1].body).toBe(mockFetch.mock.calls[0][1].body);
+      } finally {
+        randomSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("retries send() after a timeout when retrySend is true", async () => {
+      vi.useFakeTimers();
+      const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 1,
+          retrySend: true,
+        });
+        mockFetch
+          .mockRejectedValueOnce(abortError())
+          .mockResolvedValueOnce(jsonResponse(message("abc", 1), 201));
+
+        const promise = retryClient.send(params);
+        await vi.advanceTimersByTimeAsync(1550);
+
+        await expect(promise).resolves.toEqual(message("abc", 1));
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        // The retry repeats the same POST with the same body.
+        expect(mockFetch.mock.calls[1][1].method).toBe("POST");
+        expect(mockFetch.mock.calls[1][1].body).toBe(mockFetch.mock.calls[0][1].body);
+      } finally {
+        randomSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("gives up after `retries` attempts and throws the last error", async () => {
+      vi.useFakeTimers();
+      const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+      try {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 1,
+          retrySend: true,
+        });
+        mockFetch
+          .mockResolvedValueOnce(textResponse("bad gateway", 502))
+          .mockResolvedValueOnce(textResponse("unavailable", 503));
+
+        const promise = retryClient.send(params);
+        const assertion = expect(promise).rejects.toMatchObject({ statusCode: 503 });
+        await vi.advanceTimersByTimeAsync(1550);
+        await assertion;
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      } finally {
+        randomSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      [401, RelayUnauthorizedError, textResponse("unauthorized", 401)],
+      [413, RelayPayloadTooLargeError, textResponse("too large", 413)],
+      [429, RelayRateLimitError, textResponse("slow down", 429, { "Retry-After": "5" })],
+    ])("does not retry send() on %i even when retrySend is true", async (_status, ErrorClass, response) => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 2,
+        retrySend: true,
+      });
+      mockFetch.mockResolvedValueOnce(response);
+
+      await expect(retryClient.send(params)).rejects.toThrow(ErrorClass);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    // A response whose headers arrived but whose body read fails (e.g. the
+    // request timeout aborts a stalled body).
+    function brokenBodyResponse(status: number): Response {
+      return {
+        ok: false,
+        status,
+        headers: new Headers(),
+        text: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
+        json: () => Promise.reject(new DOMException("The operation was aborted", "AbortError")),
+      } as unknown as Response;
+    }
+
+    it.each([
+      [400, RelayError],
+      [404, RelayNotFoundError],
+    ])(
+      "keeps a %i terminal when reading its body fails, even when retrySend is true",
+      async (status, ErrorClass) => {
+        const retryClient = new RelayClient("http://localhost:3000", {
+          retries: 2,
+          retrySend: true,
+        });
+        mockFetch.mockResolvedValueOnce(brokenBodyResponse(status));
+
+        const error = await retryClient.send(params).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ErrorClass);
+        expect(error).toMatchObject({ statusCode: status });
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("does not retry send() when retrySend is true but retries is 0", async () => {
+      const retryClient = new RelayClient("http://localhost:3000", {
+        retries: 0,
+        retrySend: true,
+      });
+      mockFetch.mockResolvedValueOnce(textResponse("unavailable", 503));
+
+      await expect(retryClient.send(params)).rejects.toThrow(RelayError);
       expect(mockFetch).toHaveBeenCalledTimes(1);
     });
   });
