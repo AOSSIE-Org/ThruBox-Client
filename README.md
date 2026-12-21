@@ -116,18 +116,25 @@ Messages stay on the relay until they expire (the server's `ttl_days`); there is
 
 ## 🛠️ Development
 
-To build and test the SDK itself (not just consume it):
+To build and test the SDK itself (not just consume it), you need Node.js 18 or later and npm (or yarn/pnpm):
 
 ```bash
 git clone https://github.com/AOSSIE-Org/ThruBox-Client.git
 cd ThruBox-Client
 npm install
 
-npm run build     # build ESM + CJS output with tsup
-npm test          # run the Vitest suite
-npm run coverage  # run tests with coverage
-npm run lint      # ESLint
+npm run build          # build ESM + CJS output with tsup
+npm test               # run the Vitest suite
+npm run coverage       # run tests with coverage
+npm run lint           # ESLint
+npm run format:check   # Prettier check
 ```
+
+Run the test suite, linter and format check before opening a PR.
+
+This SDK is **zero-dependency at runtime**: only `devDependencies` may be used for build/test tooling. Do not add runtime dependencies without discussing it in an issue first. The package ships both ESM and CJS builds (via `tsup`) with TypeScript declarations, so avoid Node/browser-specific APIs that aren't available in both environments (the SDK uses the native `fetch` API).
+
+Discuss the project and post your PR/issue updates in the [#thrubox channel](https://discord.com/channels/995968619034984528/1525382676964446258) on Discord.
 
 ---
 
