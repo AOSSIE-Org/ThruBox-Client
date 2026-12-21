@@ -64,7 +64,7 @@ A **zero-dependency** TypeScript SDK for the [ThruBox Server](https://github.com
 
 - **Zero Runtime Dependencies**: Only devDependencies for build/test
 - **Typed Errors**: Specific error classes for rate limiting, payload size, not found, etc.
-- **Automatic Retry**: Exponential backoff on 5xx and network errors
+- **Automatic Retry**: Exponential backoff on 5xx and network errors for GET requests, and for `send()` when `retrySend` is enabled
 - **Polling**: Built-in `poll()` helper with a stop function
 - **Dual Format**: Ships ESM + CJS with TypeScript declarations
 - **Tiny**: ~2.5 KB minified
@@ -139,11 +139,18 @@ npm run lint      # ESLint
 |--------|------|---------|-------------|
 | `apiKey` | `string` | — | API key for authenticated servers |
 | `timeout` | `number` | `10000` | Request timeout in ms |
-| `retries` | `number` | `3` | Retry attempts on network errors / 5xx |
+| `retries` | `number` | `3` | Retry attempts on network errors, timeouts and 5xx. Used by `receive()` and `health()`, and by `send()` only when `retrySend` is on |
+| `retrySend` | `boolean` | `false` | Let `send()` retry on network errors, timeouts and 5xx. Turn on only for ThruBox Server 1.0+ (see below) |
 
 ### `relay.send(params): Promise<Message>`
 
 Send an encrypted message to the relay. The returned message carries the server-assigned `id` and, on ThruBox Server 1.0 or later, its `seq`. On those servers sending an identical message twice is safe: it is stored once and the existing message is returned.
+
+`send()` is not retried by default. Pass `retrySend: true` to have it use `retries` and backoff on network errors, timeouts and 5xx responses, which helps on flaky mobile networks or proxies that return occasional 502/503. 401, 413, 429 and other 4xx responses still fail immediately. Leave it off for servers older than 1.0: they give every send a new random ID, so a retried send could be stored twice.
+
+```typescript
+const relay = new RelayClient('https://relay.aossie.org', { retries: 3, retrySend: true });
+```
 
 ### `relay.receive(address, options?): Promise<Message[]>`
 
