@@ -57,7 +57,7 @@ export class RelayClient {
       }
       this.baseUrl = parsedUrl.toString().replace(/\/+$/, "");
     } catch (err) {
-      throw new Error(`Invalid base URL: ${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(`Invalid base URL: ${err instanceof Error ? err.message : String(err)}`, {cause: err});
     }
 
     this.apiKey = options?.apiKey;
